@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union, Literal
 from urllib.parse import quote, unquote
 
-from fastapi import FastAPI, HTTPException, File, Form, UploadFile, WebSocket, WebSocketDisconnect, Request
+from fastapi import FastAPI, HTTPException, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -28,17 +28,6 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 # endpoints to an existing service instead of using the local JSON files.
 AI_API_UPSTREAM = os.getenv("AI_API_UPSTREAM", "").strip().rstrip("/")
 AI_DATA_DIR = Path(__file__).parent / "data"
-LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
-
-
-def require_llm_auth(request: Request):
-    if not LLM_API_KEY:
-        return
-    auth = request.headers.get("authorization", "")
-    xkey = request.headers.get("x-api-key", "").strip()
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else xkey
-    if not token or token != LLM_API_KEY:
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 from model_engine import generate, generate_stream, load_model, ModelContextError, MODEL_ID, QUANT_MODE, MAX_CONCURRENCY
 
@@ -741,9 +730,8 @@ async def _chat_sse_stream(req: ChatCompletionRequest):
 
 
 @app.get("/v1/llm")
-async def llm_info(request: Request):
+async def llm_info():
     """Raw LLM endpoint info. No default prompt/persona is injected on this API."""
-    require_llm_auth(request)
     return {
         "ok": True,
         "model": MODEL_ID,
@@ -751,17 +739,12 @@ async def llm_info(request: Request):
         "method": "POST",
         "streaming": True,
         "stream_format": "SSE (text/event-stream), OpenAI-style chat.completion.chunk, ends with [DONE]",
-        "auth": {
-            "required": bool(LLM_API_KEY),
-            "type": "Bearer token",
-            "header": "Authorization: Bearer <LLM_API_KEY>",
-            "alt_header": "X-API-Key: <LLM_API_KEY>",
-        },
+        "auth": {"required": False},
         "notes": [
             "No default system prompt, no identity injection, no script/language enforcement.",
             "Pass your own system prompt via 'system' or as a messages item with role=system.",
             "Set stream=true for live token streaming.",
-            "Send Authorization: Bearer <key> (or X-API-Key) when LLM_API_KEY is configured.",
+            "Public API: no API key or cookie required.",
         ],
         "fields": {
             "messages": "Array of {role, content, name?, tool_calls?, tool_call_id?}. Roles: system/user/assistant/tool.",
@@ -816,9 +799,8 @@ async def llm_info(request: Request):
 
 
 @app.post("/v1/llm/chat/completions")
-async def llm_chat_completions(req: ChatCompletionRequest, request: Request):
+async def llm_chat_completions(req: ChatCompletionRequest):
     """Raw LLM chat completions. No default prompt/identity/script rules. Supports streaming."""
-    require_llm_auth(request)
     if req.stream:
         return StreamingResponse(
             _raw_chat_sse_stream(req),
