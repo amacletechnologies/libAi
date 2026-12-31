@@ -141,7 +141,7 @@ def _call_server(job: Dict[str, Any]) -> Dict[str, Any]:
             except (ValueError, AttributeError):
                 error = {}
             if error.get("type") == "exceed_context_size_error":
-                raise ModelContextError("The prompt exceeds Qwen's context window.") from exc
+                raise ModelContextError("The prompt exceeds the model context window.") from exc
         raise
 
     choice = data["choices"][0]

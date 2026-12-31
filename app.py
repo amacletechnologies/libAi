@@ -867,6 +867,363 @@ async def list_models():
     }
 
 
+# -----------------------
+# Raw Voice Pipeline API (STT -> LLM -> TTS), no default persona/prompt.
+# -----------------------
+
+class RawVoiceLLMOptions(ConversationOptions):
+    """LLM settings for raw voice pipeline. No default prompt/persona injected."""
+    max_tokens: Optional[int] = Field(default=None, ge=1)  # None = prompt/model decides
+
+    def generation_options(self) -> Dict[str, Any]:
+        return SamplingOptions.generation_options(self)
+
+
+class RawVoiceStart(BaseModel):
+    type: Literal["start"] = "start"
+    # audio in
+    input_sample_rate: int = Field(default=16000, ge=8000, le=48000)
+    # stt
+    lang: str = "hi"
+    # tts
+    voice: str = "ahana"
+    response_format: Literal["pcm16", "wav"] = "pcm16"
+    output_codec: Optional[Literal["opus"]] = None
+    # llm (empty by default)
+    system: Optional[str] = None
+    messages: List[ChatMessage] = Field(default_factory=list)
+    llm: RawVoiceLLMOptions = Field(default_factory=RawVoiceLLMOptions)
+    # turn control
+    idle_timeout_ms: int = Field(default=0, ge=0, le=30000)  # 0 = manual final trigger only
+    max_audio_seconds: int = Field(default=60, ge=1, le=300)
+
+
+def _raw_voice_messages(transcript: str, cfg: RawVoiceStart) -> List[Dict[str, Any]]:
+    messages = [m.model_dump(exclude_none=True) for m in (cfg.llm.messages or cfg.messages)]
+    system = cfg.llm.system if cfg.llm.system is not None else cfg.system
+    if system:
+        messages.insert(0, {"role": "system", "content": system})
+    messages.append({"role": "user", "content": transcript})
+    return messages
+
+
+async def _raw_voice_turn(socket: WebSocket, audio: bytearray, cfg: RawVoiceStart, turn_id: str, last_audio_at: float, send_lock: asyncio.Lock):
+    from voice_engine import (
+        TARGET_SR, TTS_SR, pcm16_to_wav, transcribe_sync, speech_sentences,
+        stream_sentence_audio,
+    )
+    from scipy.signal import resample_poly
+    import numpy as np
+
+    started = time.perf_counter()
+
+    async def send_json_safe(payload):
+        async with send_lock:
+            await socket.send_json(payload)
+
+    async def send_bytes_safe(payload):
+        async with send_lock:
+            await socket.send_bytes(payload)
+
+    if not any(audio):
+        await send_json_safe({"type": "no_speech", "turn_id": turn_id})
+        await send_json_safe({"type": "done", "turn_id": turn_id, "reason": "no_speech"})
+        return
+
+    pcm = bytes(audio)
+    input_sr = int(cfg.input_sample_rate)
+    if input_sr != TARGET_SR:
+        pcm = resample_poly(np.frombuffer(pcm, dtype='<i2').astype(np.float32), TARGET_SR, input_sr).astype('<i2').tobytes()
+
+    # STT
+    t0 = time.perf_counter()
+    transcript = await asyncio.to_thread(transcribe_sync, pcm16_to_wav(pcm, TARGET_SR), cfg.lang, "ctc")
+    stt_ms = round((time.perf_counter() - t0) * 1000, 2)
+    # short/quiet retry (same as existing live flow)
+    if not (transcript or "").strip() and (TARGET_SR * 2) // 5 <= len(pcm) <= (TARGET_SR * 2) and any(pcm):
+        t0 = time.perf_counter()
+        transcript = await asyncio.to_thread(transcribe_sync, pcm16_to_wav(pcm + bytes((TARGET_SR * 2) // 5), TARGET_SR), cfg.lang, "ctc")
+        stt_ms = round((time.perf_counter() - t0) * 1000, 2)
+    if not (transcript or "").strip() and any(pcm):
+        arr = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
+        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if 0 < peak < 1500:
+            boosted = np.clip(arr * (12000.0 / peak), -32768, 32767).astype('<i2').tobytes()
+            t0 = time.perf_counter()
+            transcript = await asyncio.to_thread(transcribe_sync, pcm16_to_wav(boosted, TARGET_SR), cfg.lang, "ctc")
+            stt_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+    transcript = (transcript or "").strip()
+    await send_json_safe({"type": "transcript_final", "turn_id": turn_id, "text": transcript, "stt_ms": stt_ms})
+    if not transcript:
+        await send_json_safe({"type": "no_speech", "turn_id": turn_id})
+        await send_json_safe({"type": "done", "turn_id": turn_id, "reason": "no_speech"})
+        return
+
+    # LLM (streaming) -> sentence chunks
+    messages = _raw_voice_messages(transcript, cfg)
+    llm = cfg.llm
+    llm_started = time.perf_counter()
+    first_token_ms = None
+
+    sentence_source = speech_sentences(generate_stream(
+        messages=messages,
+        max_new_tokens=llm.max_tokens,
+        **llm.generation_options(),
+    ))
+
+    q: asyncio.Queue = asyncio.Queue()
+
+    async def produce_sentences():
+        try:
+            async with aclosing(sentence_source) as it:
+                async for text, ft in it:
+                    nonlocal first_token_ms
+                    if first_token_ms is None:
+                        first_token_ms = ft
+                    # live text event (sentence-by-sentence) for client
+                    await send_json_safe({
+                        "type": "llm_sentence",
+                        "turn_id": turn_id,
+                        "text": text,
+                        "first_token_ms": ft,
+                    })
+                    await q.put((text, ft))
+        except Exception as e:
+            await q.put(e)
+        finally:
+            await q.put(None)
+
+    producer = asyncio.create_task(produce_sentences())
+
+    async def sentence_iter():
+        while True:
+            item = await q.get()
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    # get first sentence (wait for LLM)
+    try:
+        first = await anext(sentence_iter())
+    except StopAsyncIteration:
+        first = None
+    except Exception:
+        producer.cancel()
+        with suppress(Exception):
+            await producer
+        raise
+
+    if first is None:
+        producer.cancel()
+        with suppress(Exception):
+            await producer
+        raise HTTPException(status_code=502, detail="Model returned no speakable text")
+
+    llm_ms = round((time.perf_counter() - llm_started) * 1000, 2)
+    if first_token_ms is None:
+        first_token_ms = first[1]
+
+    # TTS (sentence-by-sentence) -> live audio back to websocket
+    response_format = cfg.response_format
+    spoken_parts: List[str] = []
+    audio_iter = stream_sentence_audio(first, sentence_iter(), cfg.lang, cfg.voice, response_format, spoken_parts)
+    audio_frames = 0
+    sent_bytes = 0
+    first_audio_ms = None
+    await send_json_safe({
+        "type": "audio_start",
+        "turn_id": turn_id,
+        "format": cfg.output_codec or response_format,
+        "sample_rate": TTS_SR,
+        "stt_ms": stt_ms,
+        "llm_ms": llm_ms,
+        "first_token_ms": first_token_ms,
+    })
+    try:
+        output = audio_iter
+        if cfg.output_codec == "opus":
+            from live_audio import opus_packets
+            output = opus_packets(audio_iter, TTS_SR)
+        async with aclosing(output) as stream:
+            async for chunk in stream:
+                # WAV header (only when not using opus framing)
+                if response_format == "wav" and audio_frames == 0 and len(chunk) == 44 and chunk.startswith(b"RIFF") and not cfg.output_codec:
+                    await send_bytes_safe(chunk)
+                    continue
+                audio_frames += 1
+                if first_audio_ms is None:
+                    first_audio_ms = round((time.perf_counter() - started) * 1000, 2)
+                await send_bytes_safe(chunk)
+                sent_bytes += len(chunk)
+    finally:
+        producer.cancel()
+        with suppress(Exception):
+            await producer
+
+    await send_json_safe({
+        "type": "done",
+        "turn_id": turn_id,
+        "reason": "completed",
+        "transcript": transcript,
+        "assistant_text": " ".join(spoken_parts),
+        "stt_ms": stt_ms,
+        "llm_ms": llm_ms,
+        "first_token_ms": first_token_ms,
+        "first_audio_ms": first_audio_ms,
+        "audio_frames": audio_frames,
+        "audio_bytes": sent_bytes,
+    })
+
+
+@app.get("/v1/voice")
+async def voice_info():
+    return {
+        "ok": True,
+        "endpoints": {
+            "live_ws": "/v1/voice/live",
+            "stt": "/v1/audio/transcriptions",
+        },
+        "pipeline": "live PCM16 audio -> final trigger -> STT (IndicConformer) -> LLM (streaming, sentence chunks) -> TTS (Mithi, streaming audio) -> websocket audio frames",
+        "auth": {"required": False},
+        "notes": [
+            "No default system prompt, no persona injection, no script/style enforcement.",
+            "Send a JSON start config, then binary PCM16 mono chunks, then {\"type\":\"final\"} to trigger processing.",
+            "Set idle_timeout_ms>0 for auto-final on silence, or keep 0 for manual final trigger only.",
+            "LLM settings go in start.llm (same fields as /v1/llm/chat/completions); null max_tokens = prompt/model decides.",
+            "Server emits transcript_final after STT, llm_sentence for each streamed LLM sentence, audio_start, binary audio frames, and done with timings.",
+            "output_codec='opus' wraps streaming TTS audio as one 20ms Opus packet per WebSocket binary message (16kHz mono) for browser/WebAudio playback.",
+            "response_format='pcm16' sends raw 16kHz mono little-endian PCM16 chunks; 'wav' starts with a streaming WAV header followed by PCM16 chunks.",
+            "Multiple turns are supported on one WebSocket connection; send a new 'start' message between turns to reconfigure.",
+        ],
+        "start_example": {
+            "type": "start",
+            "input_sample_rate": 16000,
+            "lang": "hi",
+            "voice": "ahana",
+            "system": "You are a helpful assistant.",
+            "llm": {"temperature": 0.7, "max_tokens": None, "top_p": 0.9},
+            "response_format": "pcm16",
+            "output_codec": None,
+            "idle_timeout_ms": 0,
+            "max_audio_seconds": 60
+        },
+        "client_messages": {
+            "audio": "binary PCM16 mono frames",
+            "final": {"type": "final"},
+            "ping": {"type": "ping"},
+        },
+        "server_messages": [
+            "ready", "transcript_final", "llm_sentence", "audio_start", "binary audio", "done", "error", "no_speech"
+        ],
+    }
+
+
+@app.websocket("/v1/voice/live")
+async def voice_live(socket: WebSocket):
+    """Raw live voice pipeline: PCM16 in -> final trigger -> STT -> LLM -> TTS -> audio out."""
+    from voice_engine import TARGET_SR
+
+    await socket.accept()
+    send_lock = asyncio.Lock()
+
+    async def send(payload):
+        async with send_lock:
+            await socket.send_json(payload)
+
+    try:
+        event = await asyncio.wait_for(socket.receive(), timeout=30)
+        if event["type"] == "websocket.disconnect":
+            return
+        if event.get("text") is None:
+            await send({"type": "error", "detail": "Send JSON start config first"})
+            await socket.close(code=1003)
+            return
+        cfg = RawVoiceStart.model_validate_json(event["text"])
+        await send({"type": "ready", "input_format": "pcm16", "sample_rate": cfg.input_sample_rate, "output_format": cfg.output_codec or cfg.response_format})
+
+        while True:
+            audio = bytearray()
+            turn_id = uuid.uuid4().hex
+            last_audio_at = None
+            input_sr = int(cfg.input_sample_rate)
+            bytes_per_second = input_sr * 2
+            max_audio_bytes = cfg.max_audio_seconds * bytes_per_second
+            idle_s = (cfg.idle_timeout_ms / 1000) if cfg.idle_timeout_ms > 0 else None
+            # Manual mode: wait up to 30s for first audio, then wait for explicit final.
+            input_deadline = time.perf_counter() + 30
+            final = False
+            while True:
+                timeout = max(0, input_deadline - time.perf_counter()) if input_deadline is not None else None
+                try:
+                    ev = await asyncio.wait_for(socket.receive(), timeout=timeout) if timeout is not None else await socket.receive()
+                except TimeoutError:
+                    if audio:
+                        final = True
+                        break
+                    await send({"type": "error", "detail": "No audio received", "turn_id": turn_id})
+                    await socket.close(code=1008)
+                    return
+                if ev["type"] == "websocket.disconnect":
+                    return
+                if ev.get("bytes") is not None:
+                    chunk = ev["bytes"]
+                    if not chunk or len(chunk) % 2:
+                        await send({"type": "error", "detail": "Audio chunks must be PCM16 mono bytes", "turn_id": turn_id})
+                        continue
+                    if len(audio) + len(chunk) > max_audio_bytes:
+                        await send({"type": "error", "detail": "Audio too long", "turn_id": turn_id})
+                        audio.clear()
+                        continue
+                    audio.extend(chunk)
+                    last_audio_at = time.perf_counter()
+                    input_deadline = (last_audio_at + idle_s) if idle_s is not None else None
+                    continue
+                try:
+                    msg = json.loads(ev.get("text") or "{}")
+                except ValueError:
+                    await send({"type": "error", "detail": "Invalid JSON message", "turn_id": turn_id})
+                    continue
+                mtype = msg.get("type") if isinstance(msg, dict) else None
+                if mtype == "ping":
+                    await send({"type": "pong", "turn_id": turn_id})
+                    continue
+                if mtype in ("final", "stop", "commit"):
+                    final = True
+                    break
+                if mtype == "start":
+                    # allow reconfiguring between turns
+                    try:
+                        cfg = RawVoiceStart.model_validate(msg)
+                    except ValidationError as e:
+                        await send({"type": "error", "detail": str(e), "turn_id": turn_id})
+                        continue
+                    await send({"type": "ready", "input_format": "pcm16", "sample_rate": cfg.input_sample_rate, "output_format": cfg.output_codec or cfg.response_format})
+                    continue
+                await send({"type": "error", "detail": "Unknown message type", "turn_id": turn_id})
+
+            if final and audio:
+                try:
+                    await _raw_voice_turn(socket, audio, cfg, turn_id, last_audio_at or time.perf_counter(), send_lock)
+                except HTTPException as e:
+                    await send({"type": "error", "detail": e.detail, "status": e.status_code, "turn_id": turn_id})
+                except Exception as e:
+                    logger.exception("Raw voice turn failed")
+                    await send({"type": "error", "detail": str(e), "turn_id": turn_id})
+            elif final:
+                await send({"type": "no_speech", "turn_id": turn_id})
+    except WebSocketDisconnect:
+        return
+    except Exception as e:
+        logger.exception("voice_live failed")
+        with suppress(Exception):
+            await send({"type": "error", "detail": str(e)})
+        with suppress(Exception):
+            await socket.close(code=1011)
+
+
 app.mount("/demo-assets", StaticFiles(directory=Path(__file__).parent / "web" / "vendor"), name="demo-assets")
 
 

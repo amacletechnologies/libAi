@@ -3,6 +3,7 @@
 This deployment uses **Qwen3.5-4B Q4_K_M** via `llama.cpp`. Chat can stream text over SSE.
 
 - **[IMPLEMENTATION.md](IMPLEMENTATION.md):** Request parameters and browser integration.
+- **[RAW_VOICE_API.md](RAW_VOICE_API.md):** Public live STT -> LLM -> TTS WebSocket pipeline (empty defaults, full caller control).
 - **[DOCS.md](DOCS.md):** Deployment reference and service logs.
 - **`/demo`:** Browser example for streaming chat. **`/docs`:** OpenAPI UI.
 
